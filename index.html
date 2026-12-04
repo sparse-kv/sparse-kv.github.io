@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reducing KV Cache Misses in Sparse-Attention Decoding</title>
+<meta name="description" content="MIT 6.5940 final project: fewer KV cache misses in sparse-attention decoding, with the same GPU memory.">
+<link rel="icon" href="icon.png">
+<style>
+  :root { --bg: #fcfcfb; --fg: #1b1c1f; --muted: #6b6f76; --line: #e3e2de; --accent: #d55e00; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #15171c; --fg: #e8e6e1; --muted: #9a9ea6; --line: #30343c; --accent: #f0803c; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 17px/1.55 Lato, "Helvetica Neue", Helvetica, Arial, sans-serif; }
+  main { max-width: 820px; margin: 0 auto; padding: 72px 20px 56px; }
+  h1 { font-size: clamp(28px, 5vw, 40px); line-height: 1.15; font-weight: 600; margin: 0 0 18px;
+       letter-spacing: -0.01em; text-wrap: balance; }
+  .authors { margin: 0; }
+  .course { margin: 4px 0 36px; color: var(--muted); font-size: 15px; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .links { margin: 20px 0 0; font-size: 15px; }
+  video { display: block; width: 100%; aspect-ratio: 16 / 9; border: 1px solid var(--line);
+          border-radius: 6px; background: #fcfcfb; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Reducing KV Cache Misses in Sparse-Attention Decoding</h1>
+  <p class="authors">Maggie Sui · Luran Wang · Ilai Shraga · Marc Franquesa Monés · Daniel Freudenberger</p>
+  <p class="course">MIT 6.5940 · TinyML and Efficient AI Computing · Fall 2026</p>
+
+  <video src="demo.mp4" poster="video-frame.jpg" controls muted loop playsinline preload="metadata"></video>
+  <p class="links"><a href="https://github.com/sparse-kv">github.com/sparse-kv</a></p>
+</main>
+</body>
+</html>
