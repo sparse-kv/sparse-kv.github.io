@@ -1,4 +1,4 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -6,34 +6,1424 @@
 <title>Reducing KV Cache Misses in Sparse-Attention Decoding</title>
 <meta name="description" content="MIT 6.5940 final project: fewer KV cache misses in sparse-attention decoding, with the same GPU memory.">
 <link rel="icon" href="icon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&family=Hanken+Grotesk:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
-  :root { --bg: #fcfcfb; --fg: #1b1c1f; --muted: #6b6f76; --line: #e3e2de; --accent: #d55e00; }
-  @media (prefers-color-scheme: dark) {
-    :root { --bg: #15171c; --fg: #e8e6e1; --muted: #9a9ea6; --line: #30343c; --accent: #f0803c; }
-  }
-  * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--fg);
-         font: 17px/1.55 Lato, "Helvetica Neue", Helvetica, Arial, sans-serif; }
-  main { max-width: 820px; margin: 0 auto; padding: 72px 20px 56px; }
-  h1 { font-size: clamp(28px, 5vw, 40px); line-height: 1.15; font-weight: 600; margin: 0 0 18px;
-       letter-spacing: -0.01em; text-wrap: balance; }
-  .authors { margin: 0; }
-  .course { margin: 4px 0 36px; color: var(--muted); font-size: 15px; }
-  a { color: var(--accent); text-decoration: none; }
-  a:hover { text-decoration: underline; }
-  .links { margin: 20px 0 0; font-size: 15px; }
-  video { display: block; width: 100%; aspect-ratio: 16 / 9; border: 1px solid var(--line);
-          border-radius: 6px; background: #fcfcfb; }
+:root{
+  /* One dark world, "inside the machine": a reading column beside wide instrument panels.
+     Amber = on the GPU, blue = host memory, vermilion = a miss. Grey is always the baseline. */
+  --bg:#0a0f16; --panel:#101823; --panel-2:#162130; --line:#243246;
+  --ink:#e8edf4; --ink-2:#9aa8bb; --ink-3:#71819a;
+  --gpu:#f0b03f; --host:#4f86d6; --miss:#ff5d3d;
+  --bonus:#ffe3ad; --s1:#338ced; --s2:#d28e05; --base:#7b8799;
+  --font-display:"Archivo","Arial Narrow",Arial,sans-serif;
+  --font-body:"Hanken Grotesk",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --font-mono:"JetBrains Mono",ui-monospace,Menlo,Consolas,monospace;
+  color-scheme:dark;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth;-webkit-text-size-adjust:100%}
+body{margin:0;background-color:var(--bg);color:var(--ink);font:400 18px/1.62 var(--font-body);
+  background-image:radial-gradient(circle at 1px 1px,rgba(120,150,190,.10) 1px,transparent 0);background-size:22px 22px;overflow-x:hidden}
+a{color:var(--gpu);text-decoration-thickness:1px;text-underline-offset:3px}
+a:hover{color:var(--ink)}
+:focus-visible{outline:2px solid var(--gpu);outline-offset:3px}
+p{margin:0 0 1em}
+h1,h2,h3{font-family:var(--font-display);text-wrap:balance;margin:0}
+.wrap{max-width:1160px;margin:0 auto;padding:0 clamp(16px,4vw,40px)}
+.mono{font-family:var(--font-mono)}
+.eyebrow{font:600 12px/1.4 var(--font-mono);letter-spacing:.14em;text-transform:uppercase;color:var(--gpu);margin:0 0 14px}
+
+/* top bar */
+.bar{position:sticky;top:0;z-index:20;background:rgba(10,15,22,.86);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);border-bottom:1px solid var(--line)}
+.bar .wrap{display:flex;align-items:center;gap:22px;height:44px}
+.brand{font:600 13px var(--font-mono);color:var(--ink);text-decoration:none;white-space:nowrap}
+.brand i{display:inline-block;width:8px;height:8px;background:var(--gpu);margin-right:8px}
+.bar nav{display:flex;gap:18px;overflow-x:auto;scrollbar-width:none;min-width:0}
+.bar nav::-webkit-scrollbar{display:none}
+.bar nav a{font:500 12px var(--font-mono);letter-spacing:.06em;color:var(--ink-2);text-decoration:none;white-space:nowrap;padding:13px 0}
+.bar nav a:hover,.bar nav a[aria-current="true"]{color:var(--ink)}
+.bar nav a[aria-current="true"]{box-shadow:inset 0 -2px 0 var(--gpu)}
+.progress{position:absolute;left:0;bottom:-1px;height:1px;width:100%;background:var(--gpu);transform:scaleX(0);transform-origin:0 50%}
+
+/* hero */
+.hero{padding:clamp(36px,7vw,84px) 0 clamp(36px,6vw,72px)}
+.hero h1{font-weight:800;font-stretch:116%;font-size:clamp(2.2rem,6vw,5rem);line-height:.98;letter-spacing:-.022em;max-width:19ch;margin-bottom:.42em}
+.hero .lede{font-size:clamp(1.05rem,1.6vw,1.3rem);line-height:1.5;color:var(--ink);max-width:62ch;margin-bottom:1.1em}
+.authors{font-size:.95rem;color:var(--ink-2);margin:0 0 clamp(24px,4vw,44px)}
+.authors b{color:var(--ink);font-weight:500}
+.hero h1,.hero .lede,.hero .authors,.hero .eyebrow{animation:rise .8s cubic-bezier(.2,.7,.2,1) both}
+.hero .lede{animation-delay:.1s}.hero .authors{animation-delay:.18s}
+@keyframes rise{from{opacity:0;transform:translateY(16px)}to{opacity:1;transform:none}}
+
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:4px}
+.cv{position:relative}
+.cv canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+.hero-stage{aspect-ratio:3.1/1;min-height:250px}
+.cap{font:400 12px/1.5 var(--font-mono);color:var(--ink-3);margin:10px 0 0}
+.glance{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin:clamp(28px,4vw,48px) 0 0;border-top:1px solid var(--line)}
+.glance div{padding:18px 20px 0 0}
+.glance div+div{padding-left:20px;border-left:1px solid var(--line)}
+.glance .n{font:800 clamp(1.9rem,3.6vw,3rem)/1 var(--font-display);font-stretch:112%;letter-spacing:-.02em;margin:0 0 8px}
+.glance p{font-size:.9rem;line-height:1.45;color:var(--ink-2);margin:0}
+
+/* sections */
+.sec{padding:clamp(56px,9vw,120px) 0 0;scroll-margin-top:44px}
+.sec-head{margin-bottom:clamp(24px,4vw,44px)}
+.claim{font:500 clamp(1.12rem,1.8vw,1.4rem)/1.42 var(--font-body);color:var(--ink);max-width:52ch;margin:20px 0 0;text-wrap:pretty}
+.claim em{font-style:normal;color:var(--gpu);font-weight:600}
+.sec h2{font-weight:780;font-stretch:114%;font-size:clamp(1.8rem,4vw,3.2rem);line-height:1.02;letter-spacing:-.02em;max-width:24ch}
+.sec h3{font-weight:700;font-stretch:108%;font-size:clamp(1.2rem,1.9vw,1.5rem);line-height:1.15;letter-spacing:-.01em;margin:0 0 .6em}
+.cols{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:clamp(24px,4vw,56px);align-items:start;margin-bottom:clamp(40px,6vw,80px)}
+.cols.wide-left{grid-template-columns:minmax(0,7fr) minmax(0,5fr)}
+.prose{max-width:66ch}
+.prose ul{padding-left:1.1em;margin:0 0 1em}
+.prose li{margin-bottom:.45em}
+.prose li::marker{color:var(--ink-3)}
+.prose strong{font-weight:600;color:var(--ink)}
+.dim{color:var(--ink-2)}
+.small{font-size:.9rem;line-height:1.5;color:var(--ink-2)}
+.formula{font:500 13px/1.6 var(--font-mono);background:var(--panel);border:1px solid var(--line);border-left:2px solid var(--gpu);padding:12px 14px;border-radius:2px;margin:0 0 1em;overflow-x:auto;white-space:nowrap}
+
+/* figures */
+.fig{margin:0;padding:18px clamp(14px,2vw,22px) 16px}
+.fh{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 16px;margin-bottom:12px}
+.fh b{font:650 1rem/1.3 var(--font-display);font-stretch:106%}
+.fh span{font:400 11.5px/1.4 var(--font-mono);color:var(--ink-3)}
+.legend{list-style:none;display:flex;flex-wrap:wrap;gap:6px 16px;padding:0;margin:0 0 10px;font-size:.82rem;color:var(--ink-2)}
+.legend li{display:flex;align-items:center;gap:7px}
+.sw{width:10px;height:10px;border-radius:2px;display:inline-block;flex:none}
+.sw.s1{background:var(--s1)}.sw.s2{background:var(--s2)}.sw.base{background:var(--base)}.sw.missc{background:var(--miss)}
+.sw.gpu{background:var(--gpu)}.sw.host{background:rgba(79,134,214,.35)}
+.sw.outline{background:none;border:1.5px dashed var(--ink-2)}
+.sw.evd{background:rgba(79,134,214,.32);box-shadow:inset 0 0 0 1.5px var(--ink-2)}
+.sw.dotp{background:var(--s2);border-radius:50%}
+.sw.cap{background:var(--bonus)}
+.sw.dots1{background:var(--s1);border-radius:50%}
+.sw.ring{background:var(--panel);border:2px solid var(--s1);border-radius:50%}
+.sw.hollow{background:var(--panel);border:2px solid var(--ink-2);border-radius:50%}
+.sw.dot{background:var(--ink-2);border-radius:50%}
+.sw.ln{height:2px;width:16px;border-radius:0;background:var(--base)}
+.sw.dash{height:0;width:16px;border-radius:0;background:none;border-top:2px dashed var(--ink)}
+.chart{width:100%;min-height:120px}
+.chart svg{display:block;overflow:visible}
+.note{font-size:.84rem;line-height:1.5;color:var(--ink-2);margin:12px 0 0}
+details.data{margin-top:10px;font-size:.8rem;color:var(--ink-2)}
+details.data summary{cursor:pointer;font:500 11.5px var(--font-mono);color:var(--ink-3);width:max-content}
+details.data summary:hover{color:var(--ink)}
+.tblw{overflow-x:auto;margin-top:8px}
+details.data table{border-collapse:collapse;font:400 12px var(--font-mono);font-variant-numeric:tabular-nums}
+details.data th,details.data td{text-align:right;padding:4px 12px 4px 0;border-bottom:1px solid var(--line);white-space:nowrap}
+details.data th:first-child,details.data td:first-child{text-align:left}
+details.data th{color:var(--ink-3);font-weight:500}
+
+/* svg marks */
+.tk{font:500 11px var(--font-mono);fill:var(--ink-2)}
+.tk.dimt{fill:var(--ink-3)}
+.val{font:600 11.5px var(--font-mono);fill:var(--ink)}
+.lab{font:500 12.5px var(--font-body);fill:var(--ink)}
+.lab.sub{fill:var(--ink-2)}
+.halo{paint-order:stroke;stroke:var(--panel);stroke-width:4px;stroke-linejoin:round}
+.grid{stroke:var(--line);stroke-width:1}
+.axis{stroke:#3b4d66;stroke-width:1}
+.bar-m{stroke:none}
+.f-s1{fill:var(--s1)}.f-s2{fill:var(--s2)}.f-base{fill:var(--base)}.f-miss{fill:var(--miss)}
+.f-outline{fill:none;stroke:var(--ink-2);stroke-width:1.5;stroke-dasharray:3 3}
+.ln-base{fill:none;stroke:var(--base);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.ln-oracle{fill:none;stroke:var(--ink);stroke-width:2;stroke-dasharray:5 5}
+.ln-s1,.ln-s2{fill:none;stroke:var(--s1);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.ln-s2{stroke:var(--s2)}
+.ln-s1.dashed{stroke-dasharray:5 4}
+.gapfill{fill:var(--miss);opacity:.16}
+.ref{stroke:var(--ink-2);stroke-width:1}
+.ref2{stroke:var(--ink-3);stroke-width:1;stroke-dasharray:2 4}
+.xh{stroke:var(--ink-2);stroke-width:1}
+.hit{fill:transparent}
+.grow{transform-box:fill-box;transform-origin:50% 100%;transition:transform .9s cubic-bezier(.2,.7,.2,1)}
+.grow.neg{transform-origin:50% 0}
+.growx{transform-box:fill-box;transform-origin:0 50%;transition:transform .9s cubic-bezier(.2,.7,.2,1)}
+.draw{stroke-dasharray:1;stroke-dashoffset:0;transition:stroke-dashoffset 1.5s ease}
+.fade{transition:opacity .6s ease .55s}
+.anim .rv:not(.in) .grow{transform:scaleY(0)}
+.anim .rv:not(.in) .growx{transform:scaleX(0)}
+.anim .rv:not(.in) .draw{stroke-dashoffset:1}
+.anim .rv:not(.in) .fade{opacity:0}
+.anim .rv{opacity:0;transform:translateY(22px);transition:opacity .7s ease,transform .7s cubic-bezier(.2,.7,.2,1)}
+.anim .rv.in{opacity:1;transform:none}
+
+#tip{position:fixed;top:0;left:0;z-index:50;pointer-events:none;background:#06090e;border:1px solid var(--line);border-radius:3px;padding:8px 10px;font:400 12px/1.5 var(--font-mono);color:var(--ink-2);max-width:260px}
+#tip b{color:var(--ink);font-weight:600}
+
+/* scrolly */
+.scrolly{display:grid;grid-template-columns:minmax(0,4fr) minmax(0,7fr);gap:clamp(24px,4vw,56px)}
+.stage{order:2;position:sticky;top:68px;align-self:start;height:min(74vh,580px)}
+.stage .cv{height:100%}
+.step{min-height:76vh;display:flex;flex-direction:column;justify-content:center;transition:opacity .4s}
+.step:last-child{min-height:60vh}
+.anim .step{opacity:.32}
+.anim .step.on{opacity:1}
+.step .k{font:600 12px var(--font-mono);color:var(--ink-3);letter-spacing:.1em;margin:0 0 10px}
+.step p{color:var(--ink-2)}
+.step p strong{color:var(--ink);font-weight:600}
+.question{margin:clamp(40px,7vw,96px) 0 0;padding:clamp(24px,4vw,44px) 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
+.question p{font:650 clamp(1.4rem,3vw,2.3rem)/1.18 var(--font-display);font-stretch:108%;letter-spacing:-.012em;max-width:30ch;margin:0;text-wrap:balance}
+.question em{font-style:normal;color:var(--gpu)}
+
+.setup{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0;margin:clamp(32px,5vw,56px) 0 0;border-top:1px solid var(--line)}
+.setup div{padding:16px 22px 16px 0;border-bottom:1px solid var(--line)}
+.setup dt{font:600 11px var(--font-mono);letter-spacing:.12em;text-transform:uppercase;color:var(--ink-3);margin-bottom:4px}
+.setup dd{margin:0;font-size:.95rem;line-height:1.45}
+
+/* ladder */
+.ladder{position:relative;display:flex;align-items:flex-end;gap:3px;height:210px;border-bottom:1px solid #3b4d66;margin-top:6px}
+.ladder i{flex:1;min-width:0;height:30%;background:rgba(79,134,214,.32);border-radius:2px 2px 0 0;transition:height 1s cubic-bezier(.3,.7,.2,1),background-color .5s,box-shadow .4s}
+.ladder i.c{background:var(--gpu)}
+.ladder i.miss{background:var(--miss)}
+.ladder i.ev{box-shadow:inset 0 0 0 1.5px var(--ink-2)}
+.ladder .cut,.stk .cut{position:absolute;left:0;right:0;bottom:60%;height:0;border-top:1px dashed var(--ink);transition:bottom 1s cubic-bezier(.3,.7,.2,1);pointer-events:none}
+.ladder .cut::after,.stk .cut::after{content:"selection cut";position:absolute;right:0;top:-18px;font:500 10.5px var(--font-mono);color:var(--ink);background:var(--panel);padding:0 4px}
+
+.methods{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:0 0 1.2em}
+.methods div{border-top:2px solid var(--s1);padding-top:10px}
+.methods div+div{border-top-color:var(--s2)}
+.methods.rev div{border-top-color:var(--s2)}
+.methods.rev div+div{border-top-color:var(--s1)}
+.methods b{display:block;font:650 1rem var(--font-display);font-stretch:106%;margin-bottom:4px}
+.methods p{font-size:.9rem;line-height:1.5;color:var(--ink-2);margin:0}
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 20px}
+.two h4{font:500 12px var(--font-mono);color:var(--ink-2);margin:0 0 4px}
+
+.tiles{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-bottom:clamp(40px,6vw,80px)}
+.tile{padding:20px}
+.tile .n{font:800 clamp(1.7rem,3vw,2.5rem)/1 var(--font-display);font-stretch:112%;letter-spacing:-.02em;margin:0 0 8px}
+.tile .n small{font:500 .95rem var(--font-mono);color:var(--ink-2);letter-spacing:0;margin-left:6px}
+.tile p{font-size:.9rem;line-height:1.5;color:var(--ink-2);margin:0}
+.tile .where{font:500 11px var(--font-mono);letter-spacing:.1em;text-transform:uppercase;color:var(--ink-3);margin:0 0 12px}
+
+.combo{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-bottom:clamp(32px,5vw,64px)}
+.combo .tile h3{font-size:1.05rem;margin-bottom:14px}
+.meter{display:grid;grid-template-columns:1fr auto;align-items:center;gap:4px 10px;margin:0 0 6px;font:500 11.5px var(--font-mono);color:var(--ink-2)}
+.meter span:first-child{grid-column:1/-1}
+.meter .track{height:10px;background:var(--panel-2);border-radius:0 3px 3px 0;overflow:hidden}
+.meter .track i{display:block;height:100%;background:var(--base);border-radius:0 3px 3px 0;transform-origin:0 50%;transition:transform 1s cubic-bezier(.2,.7,.2,1) .2s}
+.meter.on .track i{background:var(--gpu)}
+.meter b{color:var(--ink);font-weight:600;font-variant-numeric:tabular-nums}
+.anim .rv:not(.in) .meter .track i{transform:scaleX(0)}
+.combo .tile>p{margin-top:12px}
+
+/* sticky selection: a larger subsection inside Omission */
+.sub-head{border-top:1px solid var(--line);padding-top:clamp(28px,4vw,48px);margin-bottom:clamp(24px,4vw,44px)}
+.sub-head h3{font-weight:760;font-stretch:112%;font-size:clamp(1.5rem,3vw,2.3rem);line-height:1.05;letter-spacing:-.015em;margin:0;max-width:24ch}
+.stk{position:relative;display:flex;align-items:flex-end;gap:3px;height:230px;border-bottom:1px solid #3b4d66;margin-top:6px}
+.stk i{position:relative;flex:1;min-width:0;height:100%}
+.stk i span{position:absolute;left:0;right:0;border-radius:2px 2px 0 0;transition:height 1s cubic-bezier(.3,.7,.2,1),bottom 1s cubic-bezier(.3,.7,.2,1),background-color .5s,box-shadow .4s}
+.stk .q{bottom:0;height:30%;background:rgba(79,134,214,.32)}
+.stk .b{bottom:30%;height:0;background:var(--bonus)}
+.stk i.c .q{background:var(--gpu)}
+.stk i.miss .q{background:var(--miss)}
+.stk i.saved .q{box-shadow:inset 0 0 0 1.5px var(--ink-2)}
+.stk-status{display:flex;flex-wrap:wrap;gap:4px 22px;font:500 12px/1.5 var(--font-mono);color:var(--ink-3);margin:12px 0 0}
+.stk-status span{transition:color .4s}
+.stk-status span.on{color:var(--ink)}
+.eq{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:22px clamp(16px,3vw,40px);margin-bottom:clamp(40px,6vw,80px)}
+.eq .term{border-top:2px solid var(--ink-2);padding-top:14px;transition:opacity .5s}
+.eq .term b{display:block;font:700 clamp(1.3rem,2.6vw,2rem)/1.1 var(--font-display);font-stretch:110%;letter-spacing:-.01em;margin-bottom:10px;white-space:nowrap}
+.eq .term b span{color:var(--ink-3);font-weight:500;margin-right:.35em}
+.eq .term p{font-size:.92rem;line-height:1.5;color:var(--ink-2);margin:0}
+.eq .t-s{border-top-color:var(--ink)}
+.eq .t-b{border-top-color:var(--bonus)}
+.eq .t-b b{color:var(--bonus)}
+.eq.dimb .t-b{opacity:.35}
+
+.limits{columns:2;column-gap:clamp(24px,4vw,56px);padding-left:1.1em;margin:0;font-size:.95rem;color:var(--ink-2)}
+.limits li{break-inside:avoid;margin-bottom:.7em}
+.limits li::marker{color:var(--ink-3)}
+
+footer{margin-top:clamp(56px,9vw,120px);border-top:1px solid var(--line);padding:clamp(28px,4vw,48px) 0 56px;font-size:.92rem;color:var(--ink-2)}
+footer .cols{margin-bottom:0}
+footer h3{font:600 11px var(--font-mono);letter-spacing:.12em;text-transform:uppercase;color:var(--ink-3);margin:0 0 10px}
+footer ol{padding-left:1.2em;margin:0}
+footer li{margin-bottom:.5em}
+
+@media (max-width:900px){
+  body{font-size:17px}
+  .cols,.cols.wide-left{grid-template-columns:minmax(0,1fr)}
+  .scrolly{grid-template-columns:minmax(0,1fr);gap:0}
+  .stage{order:0;top:44px;height:44vh;min-height:260px;z-index:2;background:var(--bg);padding:10px 0;margin:0 -4px}
+  .step{min-height:62vh;justify-content:flex-start;padding-top:8vh}
+  .glance{grid-template-columns:minmax(0,1fr)}
+  .glance div{padding:16px 0}
+  .glance div+div{padding-left:0;border-left:0;border-top:1px solid var(--line)}
+  .setup{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .combo{grid-template-columns:minmax(0,1fr)}
+  .limits{columns:1}
+  .hero-stage{aspect-ratio:4/3}
+}
+@media (max-width:560px){
+  .setup,.tiles,.methods,.two,.eq{grid-template-columns:minmax(0,1fr)}
+  .hero-stage{aspect-ratio:4/5}
+}
+@media (prefers-reduced-motion:reduce){
+  html{scroll-behavior:auto}
+  .hero h1,.hero .lede,.hero .authors,.hero .eyebrow{animation:none}
+  .ladder i,.ladder .cut,.stk i span,.stk .cut,.eq .term{transition:none}
+}
 </style>
 </head>
 <body>
-<main>
-  <h1>Reducing KV Cache Misses in Sparse-Attention Decoding</h1>
-  <p class="authors">Maggie Sui · Luran Wang · Ilai Shraga · Marc Franquesa Monés · Daniel Freudenberger</p>
-  <p class="course">MIT 6.5940 · TinyML and Efficient AI Computing · Fall 2026</p>
 
-  <video src="demo.mp4" poster="video-frame.jpg" controls muted loop playsinline preload="metadata"></video>
-  <p class="links"><a href="https://github.com/sparse-kv">github.com/sparse-kv</a></p>
+<div class="bar">
+  <div class="wrap">
+    <a class="brand" href="#top"><i></i>sparse-kv</a>
+    <nav aria-label="Sections">
+      <a href="#problem">Problem</a>
+      <a href="#retention">Retention</a>
+      <a href="#allocation">Allocation</a>
+      <a href="#omission">Omission</a>
+      <a href="#together">Together</a>
+    </nav>
+  </div>
+  <div class="progress" id="progress"></div>
+</div>
+
+<main id="top">
+
+<header class="hero">
+  <div class="wrap">
+    <p class="eyebrow">MIT 6.5940 · TinyML and Efficient AI Computing · Fall 2026</p>
+    <h1>Reducing KV cache misses in sparse-attention decoding</h1>
+    <p class="lede">Sparse attention reads a few pages of keys and values per step, so the rest of the history can wait in host memory. Every page the GPU cache lacks has to be copied back while a layer waits. We study which pages to keep, how to divide the cache between layers, and which fetches can be skipped, with the same GPU memory.</p>
+    <p class="authors"><b>Maggie Sui · Luran Wang · Ilai Shraga · Marc Franquesa Monés · Daniel Freudenberger</b></p>
+
+    <div class="panel cv hero-stage"><canvas id="hero-cv" role="img" aria-label="Animation of a small GPU cache in front of a large KV history in host memory. Selected pages that are cached light up; missing pages travel from host memory to the cache."></canvas></div>
+    <p class="cap">Toy trace, not data: 160 pages, 8 selected per step, a 16-slot LRU cache. Amber is on the GPU. Red is a page fetched from host memory.</p>
+
+    <div class="glance">
+      <div><p class="n">13–14%</p><p>fewer misses than LRU when eviction follows the selector's own scores.</p></div>
+      <div><p class="n">up to 28%</p><p>fewer misses than LRU with an equal split when all layers share one cache.</p></div>
+      <div><p class="n">37%</p><p>fewer bytes fetched than LRU when half of the missing pages are skipped, at a small cost in fidelity.</p></div>
+    </div>
+  </div>
+</header>
+
+<section class="sec" id="problem">
+  <div class="wrap">
+    <header class="sec-head rv">
+      <p class="eyebrow">The problem</p>
+      <h2>A long context does not fit on the GPU, and does not have to</h2>
+    </header>
+
+    <div class="scrolly">
+      <div class="stage"><div class="panel cv"><canvas id="story" role="img" aria-label="Animation in four stages: dense attention reads the whole KV history on the GPU; sparse attention reads a few pages; the history moves to host memory and the GPU keeps a small cache; a missing page is fetched from the host."></canvas></div></div>
+      <div class="steps">
+        <article class="step on" data-mode="dense">
+          <p class="k">1 / 4</p>
+          <h3>Dense attention reads everything</h3>
+          <p>To produce one token, every layer attends to the keys and values of <strong>all</strong> earlier tokens. For a 100,000-token prompt on Qwen3-30B-A3B that history is about 9.2 GiB per request, and all of it has to sit in GPU memory.</p>
+        </article>
+        <article class="step" data-mode="sparse">
+          <p class="k">2 / 4</p>
+          <h3>Sparse attention reads a little</h3>
+          <p>Quest scores the history in pages of 16 tokens and attends only to the best 128 pages: <strong>2,048 tokens out of 100,000</strong>, about 2% per layer and step. Which pages those are changes from step to step.</p>
+        </article>
+        <article class="step" data-mode="offload">
+          <p class="k">3 / 4</p>
+          <h3>So the history can leave the GPU</h3>
+          <p>HiSparse keeps the full history in host DRAM and gives each layer a small cache on the GPU. With 4,096 token slots per layer, the cache takes <strong>384 MiB per request</strong>. One GPU can then hold longer contexts and more requests.</p>
+        </article>
+        <article class="step" data-mode="miss">
+          <p class="k">4 / 4</p>
+          <h3>Until a selected page is missing</h3>
+          <p>A selected page that is not in the cache is copied from the host, and <strong>the layer waits</strong> for it. To make room, another page is evicted. Evict a page too soon and it has to be fetched again. An extra slot also prevents more misses in some layers than in others.</p>
+        </article>
+      </div>
+    </div>
+
+    <div class="question rv">
+      <p>With the page requests and the total GPU cache fixed, <em>which pages</em> should each layer keep, and <em>how many slots</em> should each layer get?</p>
+    </div>
+
+    <dl class="setup rv">
+      <div><dt>Model</dt><dd>Qwen3-30B-A3B, 48 layers. Quest selects 2,048 tokens per layer and step</dd></div>
+      <div><dt>Requests</dt><dd>The first 100,000 tokens of a PG-19 book, then 1,024 decode steps. 10 books to develop on, 20 held out</dd></div>
+      <div><dt>Baseline</dt><dd>LRU with the same number of slots in every layer, as in HiSparse</dd></div>
+      <div><dt>Method</dt><dd>Record every layer's page requests once, then replay them against each cache design. A replay counts misses, not latency</dd></div>
+    </dl>
+  </div>
+</section>
+
+<section class="sec" id="retention">
+  <div class="wrap">
+    <header class="sec-head rv">
+      <p class="eyebrow">Retention</p>
+      <h2>Which pages should we keep?</h2>
+      <p class="claim">Textbook eviction rules do not beat LRU on this workload. Our policy evicts by the scores the selector already computes, and removes <em>13 to 14% of LRU's misses</em>.</p>
+    </header>
+
+    <div class="cols">
+      <div class="prose rv">
+        <h3>The room above LRU</h3>
+        <ul>
+          <li>On one trace, FIFO and LFU miss about one and a half times as often as LRU.</li>
+          <li>On 20 held-out books and 897 cache sizes, a two-queue cache stays within 2.5% of LRU.</li>
+          <li>Bélády's rule evicts the page needed furthest in the future. It cannot run online, but it shows the room: <strong>38% fewer misses</strong> at 4,096 slots.</li>
+        </ul>
+        <p class="dim">Recency alone does not get there. A better policy needs another signal.</p>
+      </div>
+      <figure class="panel fig rv">
+        <figcaption class="fh"><b>Miss rate against cache size</b><span>20 held-out books · 48 layers</span></figcaption>
+        <ul class="legend"><li><i class="sw ln"></i>LRU</li><li><i class="sw dash"></i>Bélády (offline oracle)</li></ul>
+        <div class="chart" id="c-curve"></div>
+      </figure>
+    </div>
+
+    <div class="cols wide-left">
+      <figure class="panel fig rv">
+        <figcaption class="fh"><b>Evicting by priority</b><span>illustration on toy scores, not data</span></figcaption>
+        <ul class="legend">
+          <li><i class="sw gpu"></i>In the GPU cache</li>
+          <li><i class="sw host"></i>In host memory only</li>
+          <li><i class="sw missc"></i>Selected but missing</li>
+          <li><i class="sw evd"></i>Just evicted</li>
+        </ul>
+        <div class="ladder" id="ladder" aria-hidden="true"></div>
+        <p class="note">Each bar is a page; its height is the selector's score. When a missing page needs room, the cached page with the lowest priority leaves. LRU would drop the one used longest ago, whatever its score.</p>
+      </figure>
+      <div class="prose rv">
+        <h3>Our policy: evict by the selector's scores</h3>
+        <p>Quest scores every page at every step, and LRU ignores those scores. A cached page that scores just below the selection cut is likely to be selected again soon, however long it has been idle.</p>
+        <p>We turn the scores into one priority per page and evict the cached page with the lowest. The priority is a small linear model per layer that predicts how soon a page will be selected again. It is fitted on the 10 development books and reads only what the selector has already computed.</p>
+      </div>
+    </div>
+
+    <div class="cols">
+      <div class="prose rv">
+        <h3>What it buys against LRU</h3>
+        <ul>
+          <li><strong>13% fewer misses at 4,096 slots and 14% at 8,192</strong>, on 20 held-out books, with the same slots in every layer.</li>
+          <li><strong>A third or more of the oracle's gap.</strong> The best two-queue setting closes under a twentieth of it.</li>
+          <li><strong>A small model is enough.</strong> Boosted trees and an MLP land within 3 points of the linear model.</li>
+        </ul>
+      </div>
+      <figure class="panel fig rv">
+        <figcaption class="fh"><b>Fewer misses than LRU</b><span>20 held-out books (exploratory) · equal split</span></figcaption>
+        <ul class="legend"><li><i class="sw base"></i>Two-queue, best setting</li><li><i class="sw s2"></i>Learned eviction (ours)</li><li><i class="sw outline"></i>Bélády (offline oracle)</li></ul>
+        <div class="chart" id="c-learned"></div>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<section class="sec" id="allocation">
+  <div class="wrap">
+    <header class="sec-head rv">
+      <p class="eyebrow">Allocation</p>
+      <h2>How much cache per layer?</h2>
+      <p class="claim">Giving busy layers a larger share of the same budget removes <em>up to 21% of LRU's misses</em>. Letting all layers share one cache does just as well, with nothing to tune.</p>
+    </header>
+
+    <div class="cols">
+      <div class="prose rv">
+        <p>HiSparse gives every layer the same number of slots. But layers differ: some keep reusing the same pages, others ask again for pages they just evicted. We compare two ways to divide the same total.</p>
+        <div class="methods">
+          <div><b>Fixed split</b><p>Per-layer budgets that minimize misses on the 10 development books, found offline and then frozen.</p></div>
+          <div><b>One shared pool</b><p>All layers evict the oldest page from a single cache. Each keeps room for its 2,048 selected tokens. Nothing is tuned.</p></div>
+        </div>
+        <p class="dim">The pool is never told the split, yet its layers settle at almost the same sizes (r = 0.989).</p>
+      </div>
+      <figure class="panel fig rv">
+        <figcaption class="fh"><b>Tokens on the GPU, by layer</b><span>Qwen3-30B-A3B · average 4,096 per layer</span></figcaption>
+        <ul class="legend"><li><i class="sw s1"></i>Fixed split (tuned offline)</li><li><i class="sw dotp"></i>Shared pool, where it settles</li></ul>
+        <div class="chart" id="c-layers"></div>
+      </figure>
+    </div>
+
+    <div class="cols wide-left">
+      <figure class="panel fig rv">
+        <figcaption class="fh"><b>Fewer misses than LRU with an equal split</b><span>cache budget in tokens per layer</span></figcaption>
+        <ul class="legend"><li><i class="sw s1"></i>Fixed split</li><li><i class="sw s2"></i>One shared pool</li></ul>
+        <div class="two">
+          <div><h4>20 held-out books</h4><div class="chart" id="c-alloc-a"></div></div>
+          <div><h4>36 prompts from new domains</h4><div class="chart" id="c-alloc-b"></div></div>
+        </div>
+      </figure>
+      <div class="prose rv">
+        <h3>Same gain, and nothing to tune</h3>
+        <ul>
+          <li><strong>An uneven split helps.</strong> The fixed split removes 11% of LRU's misses at 4,096 slots and 21% at 8,192.</li>
+          <li><strong>One pool does the same.</strong> 10% and 22% on the same books, with no fitting step and no per-layer numbers to maintain.</li>
+          <li><strong>And it travels better.</strong> On new domains the pool wins from 4,096 slots up: 15% against 13%, and 28% against 23% at 8,192.</li>
+        </ul>
+        <p class="small">At 3,072 slots the pool trails: each layer's 2,048-token floor leaves only a third of the cache to share.</p>
+      </div>
+    </div>
+
+    <div class="tiles">
+      <div class="panel tile rv">
+        <p class="where">Measured on an H200</p>
+        <p class="n">1,196 <small>vs 1,177 tok/s</small></p>
+        <p>With 32 requests decoded together on Qwen3-30B-A3B, the shared pool decodes 1.6% faster than LRU with an equal split.</p>
+      </div>
+      <div class="panel tile rv">
+        <p class="where">Measured on an RTX A6000</p>
+        <p class="n">23 <small>requests instead of 20</small></p>
+        <p>Keeping misses under 1% on Qwen3-4B, the shared pool serves three more requests in the same memory: 7.8% more tokens per second in total.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="sec" id="omission">
+  <div class="wrap">
+    <header class="sec-head rv">
+      <p class="eyebrow">Omission</p>
+      <h2>Does every missing page need a fetch?</h2>
+      <p class="claim">Skipping the lowest-scoring half of the missing pages removes <em>37% of the bytes LRU fetches</em>. It is not free: the model's output moves slightly. Sticky selection, below, swaps the page instead and costs about half as much.</p>
+    </header>
+
+    <div class="cols">
+      <div class="prose rv">
+        <p>The pages that miss are mostly ones Quest ranked low, and they carry little attention: an entirely missing page holds 0.15% of a head's attention on average, against 0.60% for the others.</p>
+        <p>So when selected pages are completely absent from the cache, the layer skips the lowest-scoring half of them, and attention renormalizes over the rest. Nothing is deleted. A skipped page can still be fetched later if it is selected again.</p>
+        <p class="dim">Skipping by score saves more than skipping at random at every cache size, because low-scoring pages come back less often.</p>
+      </div>
+      <figure class="panel fig rv">
+        <figcaption class="fh"><b>Fewer bytes fetched than LRU</b><span>20 held-out books · half of the missing pages skipped</span></figcaption>
+        <ul class="legend"><li><i class="sw s2"></i>Lowest score first (ours)</li><li><i class="sw base"></i>Random pages</li></ul>
+        <div class="chart" id="c-om"></div>
+      </figure>
+    </div>
+
+    <div class="tiles">
+      <div class="panel tile rv">
+        <p class="where">What it costs</p>
+        <p class="n">+0.0106 <small>nats per token</small></p>
+        <p>Measured against the unmodified run's own output on held-out books, at 4,096 slots. That is just above the 0.01 tolerance we set in advance. Random skipping costs about twice as much.</p>
+      </div>
+      <div class="panel tile rv">
+        <p class="where">What stays the same</p>
+        <p class="n">97.2% <small>of greedy tokens</small></p>
+        <p>are unchanged when half is skipped. Skipping a quarter cost +0.0048 nats for 17.5% less traffic on the development books, so the evidence supports a rate between a quarter and a half.</p>
+      </div>
+    </div>
+
+    <div class="sub" id="sticky">
+      <header class="sub-head rv">
+        <p class="eyebrow">Sticky selection</p>
+        <h3>Swap instead of skip</h3>
+        <p class="claim">Give every page already on the GPU a small bonus before the selection is made. That removes <em>35% of the fetches LRU makes</em>, at about half the cost of skipping.</p>
+      </header>
+
+      <div class="cols">
+        <div class="prose rv">
+          <p>Skipping leaves a hole in the selection. Sticky selection fills it. When a cached page and a missing page score almost the same, the cached one is selected and nothing is fetched.</p>
+          <div class="methods rev">
+            <div><b>Skipping</b><p>A costly page is dropped and nothing replaces it. The layer attends to fewer pages.</p></div>
+            <div><b>Sticky selection</b><p>A costly page is replaced by a cached page with nearly the same score. The layer attends to as many pages as before.</p></div>
+          </div>
+          <p class="dim">Both change what the model computes, so both are measured on fidelity as well as on traffic.</p>
+        </div>
+        <figure class="panel fig rv">
+          <figcaption class="fh"><b>The same step, without and with the bonus</b><span>illustration on toy scores, not data</span></figcaption>
+          <ul class="legend">
+            <li><i class="sw gpu"></i>On the GPU</li>
+            <li><i class="sw host"></i>In host memory</li>
+            <li><i class="sw cap"></i>Bonus</li>
+            <li><i class="sw missc"></i>Selected but missing: a fetch</li>
+            <li><i class="sw evd"></i>Fetch avoided</li>
+          </ul>
+          <div class="stk" id="stk" aria-hidden="true"></div>
+          <p class="stk-status"><span id="stk-a">Quest score alone</span><span id="stk-b">With the bonus</span></p>
+          <p class="note">Each bar is a page and its height is its Quest score. Bars that reach above the dashed line are selected. With the bonus, a cached page just under the line overtakes a missing page just above it, and that fetch never happens. The bonus is drawn larger than the 0.05 to 0.1 we use.</p>
+        </figure>
+      </div>
+
+      <div class="eq rv" id="stk-eq">
+        <div class="term t-s"><b>sticky score</b><p>What the layer ranks by now. It attends to the pages with the highest sticky scores at this step, as many as before.</p></div>
+        <div class="term t-q"><b><span>=</span>Quest score</b><p>The selector's bound on how much attention a page can receive from the current query. Quest computes it for every page of a layer at every step. We leave it as it is.</p></div>
+        <div class="term t-b"><b><span>+</span>bonus</b><p>Added only to pages already on the GPU, zero for the rest. It is a fraction of the standard deviation of that step's page scores: at 0.1, a missing page is fetched only if it beats a cached one by a tenth of a standard deviation.</p></div>
+      </div>
+
+      <div class="cols wide-left">
+        <figure class="panel fig rv">
+          <figcaption class="fh"><b>Fewer fetches than LRU, and what they cost</b><span>10 development books · 4,096 slots per layer</span></figcaption>
+          <ul class="legend"><li><i class="sw dotp"></i>Skipping missing pages</li><li><i class="sw dots1"></i>Sticky selection</li><li><i class="sw ring"></i>Sticky selection + learned eviction</li></ul>
+          <div class="chart" id="c-sticky"></div>
+          <p class="note">Lower and further right is better. Any change to the selection costs about +0.004 nats by this measure, because the reference tokens are the unmodified run's own choices: compare the points with each other and with that floor, not with zero. The bonus was chosen on these books.</p>
+        </figure>
+        <div class="prose rv">
+          <h3>Cheaper than skipping, up to a point</h3>
+          <ul>
+            <li><strong>Cheaper than skipping.</strong> A bonus of 0.1 removes 35% of LRU's fetches. Skipping half removes 37% on the same books, at about twice the cost above the measurement floor.</li>
+            <li><strong>Up to a point.</strong> A bonus of 0.2 removes 55%, but its cost more than triples.</li>
+            <li><strong>Better eviction comes on top.</strong> Learned eviction alone removes 13% and cannot change the output. With a bonus of 0.1 the two reach 42%, at no measurable extra cost.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="sec" id="together">
+  <div class="wrap">
+    <header class="sec-head rv">
+      <p class="eyebrow">Together</p>
+      <h2>Everything against LRU</h2>
+      <p class="claim">Each part changes one thing about the same cache: which pages stay, how the slots are divided, which fetches happen at all. Each beats LRU on its own, and <em>they add up</em>.</p>
+    </header>
+
+    <figure class="panel fig rv" style="margin-bottom:14px">
+      <figcaption class="fh"><b>Fewer fetches from host memory than LRU</b><span>20 held-out books · 4,096 slots per layer · LRU with an equal split = 0</span></figcaption>
+      <div class="chart" id="c-all"></div>
+      <p class="note">Eviction and allocation were replayed on two sets of recordings. Each bar is measured against LRU on its own recordings. Sticky selection was measured in the model on the 10 development books.</p>
+    </figure>
+
+    <div class="combo">
+      <div class="panel tile rv">
+        <h3>Shared pool + score-based eviction</h3>
+        <div class="meter"><span>Shared pool with LRU</span><div class="track"><i style="width:23.5%"></i></div><b>14.1%</b></div>
+        <div class="meter on"><span>With score-based eviction</span><div class="track"><i style="width:42%"></i></div><b>25.2%</b></div>
+        <p>Fewer avoidable misses (not first fetches) than LRU with an equal split. 20 held-out books.</p>
+      </div>
+      <div class="panel tile rv">
+        <h3>Fixed split + learned eviction</h3>
+        <div class="meter"><span>Fixed split with LRU</span><div class="track"><i style="width:23.3%"></i></div><b>14%</b></div>
+        <div class="meter on"><span>With learned eviction</span><div class="track"><i style="width:48.3%"></i></div><b>29%</b></div>
+        <p>Fewer avoidable misses than LRU with an equal split. 10 development books. At 8,192 slots: 42% and 60%.</p>
+      </div>
+      <div class="panel tile rv">
+        <h3>Shared pool + skipping</h3>
+        <div class="meter"><span>Shared pool with LRU</span><div class="track"><i style="width:21.3%"></i></div><b>12.8%</b></div>
+        <div class="meter on"><span>Skipping half of the missing pages too</span><div class="track"><i style="width:70.8%"></i></div><b>42.5%</b></div>
+        <p>Fewer modeled fetches than LRU with an equal split. Five development traces. Fidelity was not measured for the pair.</p>
+      </div>
+      <div class="panel tile rv">
+        <h3>Sticky selection + learned eviction</h3>
+        <div class="meter"><span>Sticky selection with LRU</span><div class="track"><i style="width:57.7%"></i></div><b>34.6%</b></div>
+        <div class="meter on"><span>With learned eviction</span><div class="track"><i style="width:69.3%"></i></div><b>41.6%</b></div>
+        <p>Fewer fetches than LRU with an equal split, at a bonus of 0.1. 10 development books. The fidelity difference is within one standard error.</p>
+      </div>
+    </div>
+
+    <div class="rv">
+      <h3 style="margin-bottom:14px">What the numbers are, and are not</h3>
+      <ul class="limits">
+        <li>Results are replays of recorded requests: they count misses and modeled bytes on identical traffic. Only the allocation results include measured GPU throughput.</li>
+        <li>Skipping pages changes what the model computes. Its fidelity was measured against the unmodified run's own tokens, at 4,096 slots only. Sticky selection changes it too, and was measured on the development books only.</li>
+        <li>The held-out passes for the benchmark and for learned eviction are exploratory: those books had been used once before.</li>
+        <li>One selector, one prompt length and one decode length for most results. A trace recorded on another GPU type selects different pages, so every comparison stays within one set of recordings.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
 </main>
+
+<footer>
+  <div class="wrap">
+    <div class="cols">
+      <div>
+        <h3>Team</h3>
+        <p>Maggie Sui, Luran Wang, Ilai Shraga, Marc Franquesa Monés and Daniel Freudenberger.<br>MIT 6.5940, TinyML and Efficient AI Computing, Fall 2026.</p>
+        <p>We thank our course project contacts, Jiaming Tang and Ruidong Wu.</p>
+        <p><a href="https://github.com/sparse-kv">github.com/sparse-kv</a> · <a href="https://sparse-kv.github.io/demo.mp4">Demo video</a></p>
+      </div>
+      <div>
+        <h3>References</h3>
+        <ol>
+          <li>J. Tang et al. <a href="https://arxiv.org/abs/2406.10774">Quest: Query-Aware Sparsity for Efficient Long-Context LLM Inference</a>. ICML, 2024.</li>
+          <li>Z. Xie et al. <a href="https://arxiv.org/abs/2608.07009">HiSparse: Scaling Sparse-Attention Decoding with Hierarchical KV Cache Management</a>. arXiv:2608.07009, 2026.</li>
+          <li>L. A. Bélády. A study of replacement algorithms for a virtual-storage computer. IBM Systems Journal 5(2), 1966.</li>
+        </ol>
+      </div>
+    </div>
+  </div>
+</footer>
+
+<div id="tip" hidden></div>
+<noscript><p style="padding:16px;text-align:center">The charts and animations on this page need JavaScript.</p></noscript>
+
+<script>
+(function(){
+'use strict';
+
+var REDUCED = !!(window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches);
+var HAS_IO = 'IntersectionObserver' in window;
+var root = document.documentElement;
+if (HAS_IO && !REDUCED) root.classList.add('anim');
+
+function $(id){ return document.getElementById(id); }
+function fmt(n){ return n.toLocaleString('en-US'); }
+function clamp(v,a,b){ return Math.max(a, Math.min(b, v)); }
+function lerp(a,b,t){ return a+(b-a)*t; }
+function ease(t){ return t<0.5 ? 2*t*t : 1-Math.pow(-2*t+2,2)/2; }
+function safe(name, fn){ try { fn(); } catch (err) { if (window.console) console.error(name, err); } }
+
+/* seeded generator, so the toy trace is the same on every load */
+function rng(seed){
+  var a = seed>>>0;
+  return function(){
+    a = (a + 0x6D2B79F5)>>>0;
+    var t = a;
+    t = Math.imul(t ^ (t>>>15), t | 1);
+    t ^= t + Math.imul(t ^ (t>>>7), t | 61);
+    return ((t ^ (t>>>14))>>>0) / 4294967296;
+  };
+}
+
+/* ---------- toy trace: scores drift, the top K pages are selected each step ---------- */
+var TOY = (function(){
+  var N=160, COLS=20, ROWS=8, K=8, C=16, T=360;
+  var r = rng(2026), b = new Float64Array(N), a = new Float64Array(N), i, t, u;
+  for (i=0;i<N;i++){ u = r(); b[i] = 2.5*u*u*u; }
+  var sel = [], mask = [];
+  var idx = [];
+  for (i=0;i<N;i++) idx.push(i);
+  function byScore(x,y){ return (b[y]+a[y]) - (b[x]+a[x]) || x-y; }
+  for (t=0;t<T;t++){
+    for (i=0;i<N;i++) a[i] = 0.85*a[i] + 0.4*(r()+r()+r()+r()-2);
+    var top = idx.slice().sort(byScore).slice(0,K);
+    var m = new Uint8Array(N);
+    for (i=0;i<K;i++) m[top[i]] = 1;
+    sel.push(top); mask.push(m);
+  }
+  function run(policy){
+    var next = [], last, p, j, q, k;
+    if (policy === 'belady'){
+      last = new Int32Array(N);
+      for (p=0;p<N;p++) last[p] = 1e9;
+      for (t=T-1;t>=0;t--){
+        next[t] = Int32Array.from(last);
+        for (j=0;j<K;j++) last[sel[t][j]] = t;
+      }
+    }
+    var slots = new Int16Array(C).fill(-1), where = new Int16Array(N).fill(-1), lastUse = new Int32Array(N).fill(-1);
+    var frames = [], cum = 0;
+    for (t=0;t<T;t++){
+      var s = sel[t], inSel = mask[t];
+      var before = Int16Array.from(slots);
+      var hitSlot = new Uint8Array(C), missSlot = new Int8Array(C).fill(-1), misses = [];
+      for (j=0;j<K;j++){ p = s[j]; if (where[p] >= 0){ lastUse[p] = t; hitSlot[where[p]] = 1; } }
+      for (j=0;j<K;j++){
+        p = s[j];
+        if (where[p] >= 0) continue;
+        k = -1;
+        for (q=0;q<C;q++) if (slots[q] < 0){ k = q; break; }
+        var ev = -1;
+        if (k < 0){
+          var best = 0;
+          for (q=0;q<C;q++){
+            var pg = slots[q];
+            if (inSel[pg]) continue;
+            var v = policy === 'lru' ? -lastUse[pg] : next[t][pg];
+            if (k < 0 || v > best){ best = v; k = q; }
+          }
+          ev = slots[k]; where[ev] = -1;
+        }
+        slots[k] = p; where[p] = k; lastUse[p] = t;
+        missSlot[k] = misses.length;
+        misses.push({page:p, slot:k, evicted:ev});
+      }
+      cum += misses.length;
+      frames.push({before:before, after:Int16Array.from(slots), hitSlot:hitSlot, missSlot:missSlot, misses:misses, cum:cum});
+    }
+    return frames;
+  }
+  return {N:N, COLS:COLS, ROWS:ROWS, K:K, C:C, T:T, sel:sel, mask:mask, frames:{lru:run('lru')}};
+})();
+
+/* ---------- canvas scenes ---------- */
+var AMBER=[240,176,63], BLUE=[79,134,214], MISS=[255,93,61], INK=[232,237,244], LINE=[44,60,84], PANEL=[16,24,35];
+function rgba(c,a){ return 'rgba('+c[0]+','+c[1]+','+c[2]+','+a+')'; }
+function mix(c,d,t){ return [Math.round(lerp(c[0],d[0],t)), Math.round(lerp(c[1],d[1],t)), Math.round(lerp(c[2],d[2],t))]; }
+function monoFont(px, w){ return (w||500)+' '+px+'px "JetBrains Mono", ui-monospace, Menlo, monospace'; }
+var MODES = {
+  dense:  {off:0, sparse:0, emph:0},
+  sparse: {off:0, sparse:1, emph:0},
+  offload:{off:1, sparse:1, emph:0},
+  miss:   {off:1, sparse:1, emph:1}
+};
+var STEP_MS = 950, ARR = 0.6, CLOCK0 = performance.now();
+
+function gridGeom(box, cols, rows, top, bottom){
+  var ip = 10, iw = box.w-2*ip, ih = box.h-top-bottom-ip;
+  var s = Math.max(3, Math.floor(Math.min(iw/cols, ih/rows)));
+  var g = Math.max(1, Math.round(s*0.16));
+  return {s:s, g:g, x0:box.x+ip+(iw-s*cols+g)/2, y0:box.y+top+(ih-s*rows+g)/2};
+}
+
+function Scene(canvas, opts){
+  this.c = canvas;
+  this.ctx = canvas.getContext('2d');
+  if (!this.ctx) throw new Error('no 2d context');
+  this.o = { mode:'miss', policy:'lru', layout:'full', onStep:null };
+  for (var k in opts) this.o[k] = opts[k];
+  this.frames = TOY.frames[this.o.policy];
+  this.target = MODES[this.o.mode];
+  this.p = { off:this.target.off, sparse:this.target.sparse, emph:this.target.emph };
+  this.visible = false; this.frozen = REDUCED; this.lastT = -1; this.last = 0;
+  this.cm = new Uint8Array(TOY.N);
+  this.resize();
+}
+Scene.prototype.setMode = function(m){
+  if (!MODES[m]) return;
+  this.target = MODES[m];
+  if (this.frozen) this.render(performance.now());
+};
+Scene.prototype.resize = function(){
+  var r = this.c.getBoundingClientRect();
+  this.dpr = Math.min(2, window.devicePixelRatio || 1);
+  this.w = r.width; this.h = r.height;
+  this.c.width = Math.max(1, Math.round(r.width*this.dpr));
+  this.c.height = Math.max(1, Math.round(r.height*this.dpr));
+  this.L = this.layout();
+  if (this.frozen) this.render(performance.now());
+};
+Scene.prototype.layout = function(){
+  var W = this.w, H = this.h;
+  var pad = Math.round(clamp(Math.min(W,H)*0.035, 6, 18));
+  var iw = W-2*pad, ih = H-2*pad;
+  if (this.o.layout === 'cache'){
+    var w8 = iw > ih*2.2;
+    return {big:null, bigFull:null, cache:{x:pad,y:pad,w:iw,h:ih}, cc:w8?8:4, cr:w8?2:4};
+  }
+  var bigFull = {x:pad, y:pad, w:iw, h:ih};
+  if (W > H*1.3){
+    var bw = Math.round(iw*0.66), gx = Math.round(iw*0.07), cw = iw-bw-gx;
+    var ch = Math.min(ih, Math.round(cw*1.08));
+    return {bigFull:bigFull, big:{x:pad,y:pad,w:bw,h:ih}, cache:{x:pad+bw+gx, y:pad+(ih-ch)/2, w:cw, h:ch}, cc:4, cr:4};
+  }
+  var bh = Math.round(ih*0.58), gy = Math.round(ih*0.07);
+  return {bigFull:bigFull, big:{x:pad,y:pad,w:iw,h:bh}, cache:{x:pad+iw*0.06, y:pad+bh+gy, w:iw*0.88, h:ih-bh-gy}, cc:8, cr:2};
+};
+Scene.prototype.render = function(now){
+  var ctx = this.ctx, W = this.w, H = this.h, L = this.L;
+  if (!W || !H || !L) return;
+  ctx.setTransform(this.dpr,0,0,this.dpr,0,0);
+  ctx.clearRect(0,0,W,H);
+  var dt = this.last ? Math.min(80, now-this.last) : 16; this.last = now;
+  var kk = this.frozen ? 1 : 1-Math.pow(0.002, dt/1000);
+  this.p.off += (this.target.off-this.p.off)*kk;
+  this.p.sparse += (this.target.sparse-this.p.sparse)*kk;
+  this.p.emph += (this.target.emph-this.p.emph)*kk;
+  var off = ease(clamp(this.p.off,0,1)), sp = clamp(this.p.sparse,0,1), em = clamp(this.p.emph,0,1);
+  var sf = this.frozen ? 47.82 : Math.max(0, (now-CLOCK0)/STEP_MS);
+  var t = Math.floor(sf) % TOY.T, ph = sf-Math.floor(sf), f = this.frames[t];
+  if (t !== this.lastT){ this.lastT = t; if (this.o.onStep) this.o.onStep(t, f); }
+  var flash = ph < 0.5 ? 1-ph/0.5 : 0;
+  var slotsNow = ph < ARR ? f.before : f.after;
+  var G = null, i, j, x, y, sz = 0;
+
+  if (L.big){
+    var B = { x:lerp(L.bigFull.x,L.big.x,off), y:lerp(L.bigFull.y,L.big.y,off), w:lerp(L.bigFull.w,L.big.w,off), h:lerp(L.bigFull.h,L.big.h,off) };
+    G = gridGeom(B, TOY.COLS, TOY.ROWS, 26, 0);
+    ctx.fillStyle = rgba(PANEL,0.6); ctx.fillRect(B.x,B.y,B.w,B.h);
+    ctx.strokeStyle = rgba(LINE,1); ctx.lineWidth = 1; ctx.strokeRect(B.x+0.5,B.y+0.5,B.w-1,B.h-1);
+    ctx.font = monoFont(10.5,600); ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
+    if (off < 0.98){ ctx.fillStyle = rgba(AMBER,1-off); ctx.fillText('GPU MEMORY  ·  FULL KV HISTORY', B.x+10, B.y+15); }
+    if (off > 0.02){ ctx.fillStyle = rgba(BLUE,off); ctx.fillText('HOST DRAM  ·  FULL KV HISTORY', B.x+10, B.y+15); }
+    var col = mix(AMBER,BLUE,off), msk = TOY.mask[t], cm = this.cm;
+    sz = G.s-G.g;
+    cm.fill(0);
+    for (j=0;j<TOY.C;j++){ if (slotsNow[j] >= 0) cm[slotsNow[j]] = 1; }
+    var ds = Math.max(2, Math.round(sz*0.32));
+    for (i=0;i<TOY.N;i++){
+      x = G.x0+(i%TOY.COLS)*G.s; y = G.y0+Math.floor(i/TOY.COLS)*G.s;
+      var bri = (0.3+0.7*flash)*(1-sp) + (msk[i] ? 0.55+0.45*flash : 0)*sp;
+      ctx.fillStyle = rgba(msk[i] && sp > 0.5 ? mix(col,INK,0.3*flash) : col, (0.15+0.85*bri).toFixed(3));
+      ctx.fillRect(x,y,sz,sz);
+      if (off > 0.05 && cm[i]){ ctx.fillStyle = rgba(AMBER,off.toFixed(3)); ctx.fillRect(x+sz-ds,y,ds,ds); }
+    }
+  }
+
+  var ca = L.big ? off : 1;
+  if (ca > 0.02){
+    var Cb = L.cache, waiting = f.misses.length > 0 && ph < ARR;
+    var footer = L.big ? 24 : 0, top = L.big ? 26 : 8;
+    var CG = gridGeom(Cb, L.cc, L.cr, top, footer);
+    var cs = CG.s-CG.g;
+    ctx.globalAlpha = ca;
+    ctx.fillStyle = rgba(PANEL,0.6); ctx.fillRect(Cb.x,Cb.y,Cb.w,Cb.h);
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = waiting ? rgba(mix(LINE,MISS,L.big ? em : 0.8),1) : rgba(LINE,1);
+    ctx.strokeRect(Cb.x+0.5,Cb.y+0.5,Cb.w-1,Cb.h-1);
+    ctx.font = monoFont(10.5,600); ctx.textBaseline = 'middle';
+    if (L.big){
+      ctx.textAlign = 'left'; ctx.fillStyle = rgba(AMBER,1);
+      ctx.fillText('GPU CACHE  ·  '+TOY.C+' SLOTS', Cb.x+10, Cb.y+15);
+      if (waiting && em > 0.05 && Cb.w > 260){ ctx.textAlign = 'right'; ctx.fillStyle = rgba(MISS,em.toFixed(3)); ctx.fillText('LAYER WAITS', Cb.x+Cb.w-10, Cb.y+15); }
+    }
+    for (j=0;j<TOY.C;j++){
+      x = CG.x0+(j%L.cc)*CG.s; y = CG.y0+Math.floor(j/L.cc)*CG.s;
+      ctx.strokeStyle = rgba(LINE,1); ctx.strokeRect(x+0.5,y+0.5,cs-1,cs-1);
+      var pb = f.before[j];
+      if (f.missSlot[j] >= 0){
+        if (pb >= 0 && ph < 0.3){ ctx.fillStyle = rgba(AMBER,(0.55*(1-ph/0.3)).toFixed(3)); ctx.fillRect(x,y,cs,cs); }
+        if (ph >= ARR){ ctx.fillStyle = rgba(mix(MISS,AMBER,(ph-ARR)/(1-ARR)),0.95); ctx.fillRect(x,y,cs,cs); }
+      } else if (pb >= 0){
+        if (f.hitSlot[j]) ctx.fillStyle = rgba(mix(AMBER,INK,0.45*flash),(0.72+0.28*flash).toFixed(3));
+        else ctx.fillStyle = rgba(AMBER,0.5);
+        ctx.fillRect(x,y,cs,cs);
+      }
+    }
+    if (ph < ARR){
+      var u = clamp((ph-0.05)/(ARR-0.1),0,1), e = ease(u);
+      for (var q=0;q<f.misses.length;q++){
+        var m = f.misses[q];
+        var ex = CG.x0+(m.slot%L.cc)*CG.s+cs/2, ey = CG.y0+Math.floor(m.slot/L.cc)*CG.s+cs/2, sx, sy;
+        if (G){
+          var cx0 = G.x0+(m.page%TOY.COLS)*G.s, cy0 = G.y0+Math.floor(m.page/TOY.COLS)*G.s;
+          sx = cx0+sz/2; sy = cy0+sz/2;
+          ctx.strokeStyle = rgba(MISS,(1-0.5*u).toFixed(3)); ctx.lineWidth = 1.5;
+          ctx.strokeRect(cx0-1.5,cy0-1.5,sz+3,sz+3);
+        } else {
+          sx = -8; sy = Cb.y+Cb.h*(0.2+0.6*((m.page*7)%10)/9);
+        }
+        var cx = (sx+ex)/2+(ey-sy)*0.16, cy = (sy+ey)/2-(ex-sx)*0.16;
+        var tail = Math.max(0, e-0.35), n = 10, v0, v1, a0, a1;
+        ctx.lineWidth = 2; ctx.lineCap = 'round';
+        for (i=0;i<n;i++){
+          v0 = lerp(tail,e,i/n); v1 = lerp(tail,e,(i+1)/n); a0 = 1-v0; a1 = 1-v1;
+          ctx.strokeStyle = rgba(MISS,(0.06+0.8*(i+1)/n).toFixed(3));
+          ctx.beginPath();
+          ctx.moveTo(a0*a0*sx+2*a0*v0*cx+v0*v0*ex, a0*a0*sy+2*a0*v0*cy+v0*v0*ey);
+          ctx.lineTo(a1*a1*sx+2*a1*v1*cx+v1*v1*ex, a1*a1*sy+2*a1*v1*cy+v1*v1*ey);
+          ctx.stroke();
+        }
+        var be = 1-e, hx = be*be*sx+2*be*e*cx+e*e*ex, hy = be*be*sy+2*be*e*cy+e*e*ey;
+        var hs = Math.max(4, Math.min(cs*0.5, 14));
+        ctx.fillStyle = rgba(MISS,1); ctx.fillRect(hx-hs/2,hy-hs/2,hs,hs);
+      }
+    }
+    if (footer){
+      var rate = (100*f.cum/((t+1)*TOY.K)).toFixed(1);
+      ctx.font = monoFont(10.5,500); ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+      ctx.fillStyle = rgba(INK,0.82);
+      ctx.fillText(Cb.w > 240 ? 'step '+(t+1)+'  ·  '+f.cum+' misses  ·  '+rate+'%' : f.cum+' misses · '+rate+'%', Cb.x+10, Cb.y+Cb.h-14);
+    }
+    ctx.globalAlpha = 1;
+  }
+};
+
+var scenes = [], rafOn = false;
+function loop(now){
+  var any = false;
+  for (var i=0;i<scenes.length;i++){ if (scenes[i].visible){ scenes[i].render(now); any = true; } }
+  if (any) requestAnimationFrame(loop); else rafOn = false;
+}
+function kick(){ if (!rafOn && !REDUCED){ rafOn = true; requestAnimationFrame(loop); } }
+function mount(id, opts){
+  var c = $(id); if (!c) return null;
+  var s;
+  try { s = new Scene(c, opts); } catch (err) { return null; }
+  scenes.push(s);
+  if ('ResizeObserver' in window) new ResizeObserver(function(){ s.resize(); }).observe(c);
+  else window.addEventListener('resize', function(){ s.resize(); });
+  if (HAS_IO){
+    new IntersectionObserver(function(es){ s.visible = es[es.length-1].isIntersecting; if (s.visible) kick(); }, {rootMargin:'80px'}).observe(c);
+  } else { s.visible = true; kick(); }
+  return s;
+}
+
+safe('scenes', function(){
+  mount('hero-cv', {mode:'miss'});
+  var story = mount('story', {mode:'dense'});
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(function(){ scenes.forEach(function(s){ if (s.frozen) s.render(performance.now()); }); });
+
+  var steps = Array.prototype.slice.call(document.querySelectorAll('.step'));
+  if (HAS_IO && steps.length){
+    var narrow = window.matchMedia && matchMedia('(max-width: 900px)').matches;
+    var io = new IntersectionObserver(function(es){
+      es.forEach(function(en){
+        if (!en.isIntersecting) return;
+        steps.forEach(function(s){ s.classList.toggle('on', s === en.target); });
+        if (story) story.setMode(en.target.getAttribute('data-mode'));
+      });
+    }, {rootMargin: narrow ? '-62% 0px -30% 0px' : '-45% 0px -45% 0px'});
+    steps.forEach(function(s){ io.observe(s); });
+  } else if (story) { story.setMode('miss'); }
+});
+
+/* ---------- page chrome: reveal, progress, current section ---------- */
+safe('chrome', function(){
+  var rv = Array.prototype.slice.call(document.querySelectorAll('.rv'));
+  if (root.classList.contains('anim')){
+    var io = new IntersectionObserver(function(es){
+      es.forEach(function(en){ if (en.isIntersecting){ en.target.classList.add('in'); io.unobserve(en.target); } });
+    }, {threshold:0.1, rootMargin:'0px 0px -6% 0px'});
+    rv.forEach(function(el){ io.observe(el); });
+    window.addEventListener('beforeprint', function(){ rv.forEach(function(el){ el.classList.add('in'); }); });
+  } else { rv.forEach(function(el){ el.classList.add('in'); }); }
+
+  var bar = $('progress'), ticking = false;
+  function prog(){
+    ticking = false;
+    var max = document.documentElement.scrollHeight-window.innerHeight;
+    if (bar) bar.style.transform = 'scaleX('+(max > 0 ? clamp(window.scrollY/max,0,1) : 0)+')';
+  }
+  window.addEventListener('scroll', function(){ if (!ticking){ ticking = true; requestAnimationFrame(prog); } }, {passive:true});
+  prog();
+
+  if (HAS_IO){
+    var links = {};
+    Array.prototype.forEach.call(document.querySelectorAll('.bar nav a'), function(a){ links[a.getAttribute('href').slice(1)] = a; });
+    var sio = new IntersectionObserver(function(es){
+      es.forEach(function(en){
+        if (!en.isIntersecting) return;
+        for (var k in links) links[k].setAttribute('aria-current', k === en.target.id ? 'true' : 'false');
+      });
+    }, {rootMargin:'-40% 0px -55% 0px'});
+    Array.prototype.forEach.call(document.querySelectorAll('section.sec'), function(s){ sio.observe(s); });
+  }
+});
+
+/* ---------- chart helpers ---------- */
+var NS = 'http://www.w3.org/2000/svg';
+function S(tag, attrs, parent){
+  var e = document.createElementNS(NS, tag);
+  for (var k in attrs) e.setAttribute(k, attrs[k]);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+function T(parent, x, y, text, cls, anchor){
+  var e = S('text', {x:x, y:y, 'class':cls || 'tk', 'text-anchor':anchor || 'start'}, parent);
+  e.textContent = text;
+  return e;
+}
+var tip = $('tip');
+function moveTip(ev){
+  var pad = 14, w = tip.offsetWidth, h = tip.offsetHeight, x = ev.clientX+pad, y = ev.clientY+pad;
+  if (x+w > window.innerWidth-8) x = ev.clientX-w-pad;
+  if (y+h > window.innerHeight-8) y = ev.clientY-h-pad;
+  tip.style.transform = 'translate('+Math.max(8,x)+'px,'+Math.max(8,y)+'px)';
+}
+function bindTip(node, html, onShow, onHide){
+  node.addEventListener('pointerenter', function(ev){
+    tip.innerHTML = typeof html === 'function' ? html() : html;
+    tip.hidden = false; moveTip(ev);
+    if (onShow) onShow();
+  });
+  node.addEventListener('pointermove', moveTip);
+  node.addEventListener('pointerleave', function(){ tip.hidden = true; if (onHide) onHide(); });
+}
+function barPath(x, y, w, h, up){
+  var r = Math.max(0, Math.min(4, h, w/2));
+  if (up) return 'M'+x+','+(y+h)+'V'+(y+r)+'Q'+x+','+y+' '+(x+r)+','+y+'H'+(x+w-r)+'Q'+(x+w)+','+y+' '+(x+w)+','+(y+r)+'V'+(y+h)+'Z';
+  return 'M'+x+','+y+'V'+(y+h-r)+'Q'+x+','+(y+h)+' '+(x+r)+','+(y+h)+'H'+(x+w-r)+'Q'+(x+w)+','+(y+h)+' '+(x+w)+','+(y+h-r)+'V'+y+'Z';
+}
+var charts = [];
+function chart(id, draw){
+  var host = $(id); if (!host) return null;
+  var c = { host:host, w:0 };
+  c.go = function(force){
+    var w = Math.floor(host.clientWidth);
+    if (!w || (w === c.w && !force)) return;
+    c.w = w; host.textContent = '';
+    try { draw(host, w); } catch (err) { if (window.console) console.error(id, err); }
+  };
+  charts.push(c); c.go();
+  return c;
+}
+var rz = 0;
+window.addEventListener('resize', function(){ clearTimeout(rz); rz = setTimeout(function(){ charts.forEach(function(c){ c.go(); }); }, 150); });
+
+function dataTable(afterId, head, rows){
+  var host = $(afterId); if (!host) return;
+  var d = document.createElement('details'); d.className = 'data';
+  var s = document.createElement('summary'); s.textContent = 'Data table'; d.appendChild(s);
+  var w = document.createElement('div'); w.className = 'tblw';
+  var tb = document.createElement('table'), tr = document.createElement('tr');
+  head.forEach(function(h){ var th = document.createElement('th'); th.textContent = h; tr.appendChild(th); });
+  tb.appendChild(tr);
+  rows.forEach(function(r){
+    var row = document.createElement('tr');
+    r.forEach(function(v){ var td = document.createElement('td'); td.textContent = v; row.appendChild(td); });
+    tb.appendChild(row);
+  });
+  w.appendChild(tb); d.appendChild(w);
+  host.parentNode.insertBefore(d, host.nextSibling);
+}
+
+/* vertical grouped bars; a series with outline:true is drawn as a dashed frame (an offline bound) */
+function groupedBars(host, W, o){
+  var H = o.height || 300, m = {l:o.left || 40, r:8, t:20, b:o.groupTitle ? 48 : 28};
+  var svg = S('svg', {width:W, height:H, viewBox:'0 0 '+W+' '+H, role:'img', 'aria-label':o.aria || ''}, host);
+  var pw = W-m.l-m.r, ph = H-m.t-m.b;
+  function y(v){ return m.t+ph*(1-(v-o.min)/(o.max-o.min)); }
+  o.ticks.forEach(function(tv){
+    var yy = Math.round(y(tv))+0.5;
+    S('line', {x1:m.l, x2:W-m.r, y1:yy, y2:yy, 'class':tv === 0 ? 'axis' : 'grid'}, svg);
+    T(svg, m.l-8, yy+4, o.fmtTick ? o.fmtTick(tv) : String(tv), 'tk', 'end');
+  });
+  var ng = o.groups.length, ns = o.series.length, gw = pw/ng;
+  var bw = Math.max(4, Math.min(24, (gw*0.74-(ns-1)*2)/ns)), tot = ns*bw+(ns-1)*2;
+  o.groups.forEach(function(g, gi){
+    var gx = m.l+gw*gi+(gw-tot)/2;
+    o.series.forEach(function(s, si){
+      var v = s.values[gi];
+      if (v == null) return;
+      var x = gx+si*(bw+2), y0 = y(0), y1 = y(v), top = Math.min(y0,y1), h = Math.abs(y1-y0);
+      if (h > 0.5){
+        var p = S('path', {d:barPath(x,top,bw,h,v >= 0), 'class':'bar-m '+s.cls+' grow'+(v < 0 ? ' neg' : '')}, svg);
+        p.style.transitionDelay = (gi*90+si*70)+'ms';
+        bindTip(p, '<b>'+s.name+'</b><br>'+g+(o.groupUnit || '')+': '+o.fmtVal(v, gi, si));
+      }
+      if (o.fmtLab && bw >= 12) T(svg, x+bw/2, v >= 0 ? top-6 : top+h+14, o.fmtLab(v), 'val fade', 'middle');
+    });
+    T(svg, m.l+gw*gi+gw/2, H-m.b+18, g, 'tk', 'middle');
+  });
+  if (o.groupTitle) T(svg, m.l+pw/2, H-8, o.groupTitle, 'tk dimt', 'middle');
+  if (o.axisTitle) T(svg, 0, 10, o.axisTitle, 'tk dimt', 'start');
+  return svg;
+}
+
+/* horizontal bars: one row per method, all measured against LRU = 0 */
+function hbars(host, W, o){
+  var stack = W < 600, lw = stack ? 0 : 250, rh = stack ? 50 : 38, bt = 16, top = 4, extra = 0;
+  o.rows.forEach(function(r){ if (r.sep) extra += 32; });
+  var H = top+o.rows.length*rh+extra+30;
+  var svg = S('svg', {width:W, height:H, viewBox:'0 0 '+W+' '+H, role:'img', 'aria-label':o.aria || ''}, host);
+  var pw = W-lw-54;
+  function x(v){ return lw+pw*v/o.max; }
+  o.ticks.forEach(function(tv){
+    var xx = Math.round(x(tv))+0.5;
+    S('line', {x1:xx, x2:xx, y1:top, y2:H-28, 'class':tv === 0 ? 'axis' : 'grid'}, svg);
+    T(svg, xx, H-12, tv+'%', 'tk', 'middle');
+  });
+  var yy = top;
+  o.rows.forEach(function(r, i){
+    if (r.sep){ T(svg, stack ? 4 : lw+8, yy+21, r.sep, 'tk dimt halo', 'start'); yy += 32; }
+    var by = stack ? yy+24 : yy+(rh-bt)/2;
+    if (stack) T(svg, 4, yy+15, r.label, 'lab halo', 'start');
+    else T(svg, lw-12, by+bt/2+4, r.label, r.ref ? 'lab sub' : 'lab', 'end');
+    var x0 = x(0), w = Math.max(2, x(r.v)-x0), rr = Math.min(4, w, bt/2);
+    var p = S('path', {d:'M'+x0+','+by+'H'+(x0+w-rr)+'Q'+(x0+w)+','+by+' '+(x0+w)+','+(by+rr)+'V'+(by+bt-rr)+'Q'+(x0+w)+','+(by+bt)+' '+(x0+w-rr)+','+(by+bt)+'H'+x0+'Z', 'class':'bar-m '+r.cls+' growx'}, svg);
+    p.style.transitionDelay = (i*90)+'ms';
+    T(svg, x0+w+8, by+bt/2+4, r.text, 'val fade', 'start');
+    var hit = S('rect', {x:x0, y:yy, width:pw, height:rh, 'class':'hit'}, svg);
+    bindTip(hit, '<b>'+r.label+'</b><br>'+r.tip);
+    yy += rh;
+  });
+}
+
+/* ---------- charts ---------- */
+safe('curve', function(){
+  var caps = [2048,3072,4096,6144,8192], lru = [17.04,7.12,4.39,2.46,1.74], bel = [16.85,4.67,2.71,1.52,1.14];
+  chart('c-curve', function(host, W){
+    var H = 330, roomy = W >= 520, m = {l:40, r:roomy ? 96 : 14, t:16, b:44};
+    var svg = S('svg', {width:W, height:H, viewBox:'0 0 '+W+' '+H, role:'img', 'aria-label':'Miss rate falls from 17% at 2,048 slots to 1.7% at 8,192 for LRU. Bélády is lower at every size: 2.71% against 4.39% at 4,096 slots.'}, host);
+    var pw = W-m.l-m.r, ph = H-m.t-m.b;
+    function x(c){ return m.l+pw*(Math.log(c/2048)/Math.log(4)); }
+    function y(v){ return m.t+ph*(1-v/18); }
+    [0,5,10,15].forEach(function(tv){
+      var yy = Math.round(y(tv))+0.5;
+      S('line', {x1:m.l, x2:W-m.r, y1:yy, y2:yy, 'class':tv === 0 ? 'axis' : 'grid'}, svg);
+      T(svg, m.l-8, yy+4, tv+'%', 'tk', 'end');
+    });
+    caps.forEach(function(c, i){
+      if (W < 440 && (i === 1 || i === 3)) return;
+      T(svg, x(c), H-m.b+18, fmt(c), 'tk', 'middle');
+    });
+    T(svg, m.l+pw/2, H-8, 'cache size per layer (token slots)', 'tk dimt', 'middle');
+    function pts(arr){ return arr.map(function(v, i){ return x(caps[i]).toFixed(1)+','+y(v).toFixed(1); }); }
+    var pl = pts(lru), pb = pts(bel);
+    S('path', {d:'M'+pl.join('L')+'L'+pb.slice().reverse().join('L')+'Z', 'class':'gapfill fade'}, svg);
+    S('path', {d:'M'+pb.join('L'), 'class':'ln-oracle fade'}, svg);
+    S('path', {d:'M'+pl.join('L'), 'class':'ln-base draw', pathLength:1}, svg);
+    caps.forEach(function(c, i){
+      S('circle', {cx:x(c), cy:y(bel[i]), r:4, fill:'var(--ink)', stroke:'var(--panel)', 'stroke-width':2, 'class':'fade'}, svg);
+      S('circle', {cx:x(c), cy:y(lru[i]), r:4, fill:'var(--base)', stroke:'var(--panel)', 'stroke-width':2, 'class':'fade'}, svg);
+    });
+    var ax = x(4096);
+    S('line', {x1:ax, x2:ax, y1:y(4.39)-7, y2:y(9.4), 'class':'ref fade'}, svg);
+    T(svg, ax+8, y(10.6), 'at 4,096 slots', 'tk fade', 'start');
+    T(svg, ax+8, y(10.6)+16, '4.39% → 2.71%', 'val fade', 'start');
+    T(svg, ax+8, y(10.6)+32, '38% fewer misses', 'val fade', 'start');
+    if (roomy){
+      T(svg, x(8192)+10, y(1.74)-6, 'LRU 1.74%', 'tk fade', 'start');
+      T(svg, x(8192)+10, y(1.14)+12, 'Bélády 1.14%', 'tk fade', 'start');
+    }
+    var xh = S('line', {x1:0, x2:0, y1:m.t, y2:H-m.b, 'class':'xh', visibility:'hidden'}, svg);
+    caps.forEach(function(c, i){
+      var xa = i ? (x(caps[i-1])+x(c))/2 : m.l, xb = i < caps.length-1 ? (x(c)+x(caps[i+1]))/2 : W-m.r;
+      var hit = S('rect', {x:xa, y:m.t, width:xb-xa, height:ph, 'class':'hit'}, svg);
+      bindTip(hit, '<b>'+fmt(c)+' slots per layer</b><br>LRU: '+lru[i].toFixed(2)+'%<br>Bélády: '+bel[i].toFixed(2)+'%<br>'+(100*(1-bel[i]/lru[i])).toFixed(0)+'% fewer misses',
+        function(){ xh.setAttribute('x1', x(c)); xh.setAttribute('x2', x(c)); xh.setAttribute('visibility', 'visible'); },
+        function(){ xh.setAttribute('visibility', 'hidden'); });
+    });
+  });
+  dataTable('c-curve', ['Slots per layer','LRU, %','Bélády, %'], caps.map(function(c, i){ return [fmt(c), lru[i].toFixed(2), bel[i].toFixed(2)]; }));
+});
+
+safe('learned', function(){
+  var series = [
+    {name:'Two-queue, best setting', cls:'f-base', values:[0.6,1.6]},
+    {name:'Learned eviction (ours)', cls:'f-s2', values:[13,14]},
+    {name:'Bélády (offline oracle)', cls:'f-outline', values:[38,35]}
+  ];
+  chart('c-learned', function(host, W){
+    groupedBars(host, W, {groups:['4,096 slots','8,192 slots'], series:series, min:0, max:42, ticks:[0,10,20,30,40], height:310,
+      fmtTick:function(v){ return v+'%'; }, fmtVal:function(v){ return v+'% fewer misses than LRU'; },
+      fmtLab:function(v){ return (v < 10 ? v.toFixed(1) : v)+'%'; },
+      aria:'Fewer misses than LRU on 20 held-out books. At 4,096 slots: two-queue 0.6%, learned eviction 13%, Bélády 38%. At 8,192 slots: 1.6%, 14% and 35%.'});
+  });
+});
+
+safe('layers', function(){
+  var FIXED = [2848,3344,4144,3152,5280,2992,4576,3104,3040,3456,5280,3776,4352,3600,4544,5264,3024,4256,5296,3456,3440,4080,5088,3936,4480,3424,5056,5552,2944,4016,5344,3696,3568,4144,4576,3680,4272,3104,4288,4960,2784,3712,4464,4848,4096,7152,3872,3248];
+  var POOL = [2783,3367,4127,3097,5295,3086,4341,3094,3041,3423,5250,3934,4301,3611,4418,5326,2991,4198,5144,3400,3320,4082,4793,3873,4301,3295,5153,5789,2866,3968,5356,3627,3390,4139,4477,3626,4218,2899,4451,5354,2770,3795,4646,5194,4106,7761,3857,3275];
+  chart('c-layers', function(host, W){
+    var H = 320, m = {l:44, r:8, t:14, b:40}, YMAX = 8000;
+    var svg = S('svg', {width:W, height:H, viewBox:'0 0 '+W+' '+H, role:'img', 'aria-label':'Cache slots per layer for 48 layers. The fixed split ranges from 2,784 to 7,152 slots; the shared pool settles at nearly the same sizes, from 2,770 to 7,761.'}, host);
+    var pw = W-m.l-m.r, ph = H-m.t-m.b, step = pw/48, bw = Math.max(2, step-2), i;
+    function y(v){ return m.t+ph*(1-v/YMAX); }
+    [0,2000,4000,6000,8000].forEach(function(tv){
+      var yy = Math.round(y(tv))+0.5;
+      S('line', {x1:m.l, x2:W-m.r, y1:yy, y2:yy, 'class':tv === 0 ? 'axis' : 'grid'}, svg);
+      T(svg, m.l-8, yy+4, fmt(tv), 'tk', 'end');
+    });
+    for (i=0;i<48;i++){
+      var bx = m.l+i*step+(step-bw)/2, by = y(FIXED[i]);
+      var r = S('rect', {x:bx.toFixed(2), y:by.toFixed(2), width:bw.toFixed(2), height:(y(0)-by).toFixed(2), 'class':'f-s1 grow'}, svg);
+      r.style.transitionDelay = (i*10)+'ms';
+      if (i % 8 === 0 || i === 47) T(svg, m.l+i*step+step/2, H-m.b+18, String(i), 'tk', 'middle');
+    }
+    T(svg, m.l+pw/2, H-6, 'layer', 'tk dimt', 'middle');
+    var ye = Math.round(y(4096))+0.5;
+    S('line', {x1:m.l, x2:W-m.r, y1:ye, y2:ye, 'class':'ref'}, svg);
+    for (i=0;i<48;i++){
+      S('circle', {cx:(m.l+i*step+step/2).toFixed(2), cy:y(POOL[i]).toFixed(2), r:Math.max(2.5, Math.min(4, step*0.36)), fill:'var(--s2)', stroke:'var(--panel)', 'stroke-width':1.5, 'class':'fade'}, svg);
+    }
+    T(svg, W-m.r-4, ye-7, 'LRU baseline: 4,096 in every layer', 'tk halo', 'end');
+    for (i=0;i<48;i++){
+      (function(i){
+        var hit = S('rect', {x:m.l+i*step, y:m.t, width:step, height:ph, 'class':'hit'}, svg);
+        bindTip(hit, '<b>Layer '+i+'</b><br>equal split: 4,096<br>fixed split: '+fmt(FIXED[i])+'<br>shared pool: '+fmt(POOL[i])+' (mean)');
+      })(i);
+    }
+  });
+  var rows = [];
+  for (var i=0;i<48;i++) rows.push([String(i), '4,096', fmt(FIXED[i]), fmt(POOL[i])]);
+  dataTable('c-layers', ['Layer','Equal split','Fixed split','Shared pool, mean occupancy'], rows);
+});
+
+safe('alloc', function(){
+  var groups = ['3,072','4,096','6,144','8,192'];
+  var A = [{name:'Fixed split', cls:'f-s1', values:[5.0,11.0,16.8,21.0]}, {name:'One shared pool', cls:'f-s2', values:[1.4,9.6,16.9,21.6]}];
+  var B = [{name:'Fixed split', cls:'f-s1', values:[4.6,13.4,21.8,23.3]}, {name:'One shared pool', cls:'f-s2', values:[2.5,15.2,25.8,27.5]}];
+  function draw(series, what){
+    return function(host, W){
+      groupedBars(host, W, {groups:groups, series:series, min:0, max:32, ticks:[0,10,20,30], height:270, left:36, groupUnit:' tokens per layer',
+        fmtTick:function(v){ return v+'%'; }, fmtVal:function(v){ return v.toFixed(1)+'% fewer misses than LRU with an equal split'; }, fmtLab:function(v){ return v.toFixed(0); },
+        aria:'Fewer misses than LRU with an equal split on '+what+', at four cache budgets, for the fixed split and the shared pool.'});
+    };
+  }
+  chart('c-alloc-a', draw(A, '20 held-out books'));
+  chart('c-alloc-b', draw(B, '36 prompts from new domains'));
+});
+
+safe('omission', function(){
+  var series = [
+    {name:'Lowest score first (ours)', cls:'f-s2', values:[41.6,37.3,32.3,28.5]},
+    {name:'Random pages', cls:'f-base', values:[36.7,32.5,28.0,24.7]}
+  ];
+  chart('c-om', function(host, W){
+    groupedBars(host, W, {groups:['3,072','4,096','6,144','8,192'], groupTitle:'cache size per layer (token slots)', groupUnit:' slots', series:series,
+      min:0, max:48, ticks:[0,10,20,30,40], height:320,
+      fmtTick:function(v){ return v+'%'; }, fmtVal:function(v){ return v.toFixed(1)+'% fewer bytes fetched than LRU'; }, fmtLab:function(v){ return v.toFixed(0)+'%'; },
+      aria:'Fewer bytes fetched than LRU when half of the missing pages are skipped, on 20 held-out books: 42%, 37%, 32% and 29% by score at 3,072 to 8,192 slots; 37%, 33%, 28% and 25% at random.'});
+  });
+});
+
+safe('sticky', function(){
+  var FLOOR = 0.0038;
+  var series = [
+    {name:'Skipping missing pages', line:'ln-s2 draw', col:'var(--s2)', pts:[[17.6,0.0068,0.0030,'a quarter skipped','skip ¼'],[36.6,0.0103,0.0065,'half skipped','skip ½']]},
+    {name:'Sticky selection', line:'ln-s1 draw', col:'var(--s1)', pts:[[19.7,0.0056,0.0019,'bonus 0.05','0.05'],[34.6,0.0073,0.0035,'bonus 0.1','0.1'],[54.9,0.0158,0.0120,'bonus 0.2','bonus 0.2']]},
+    {name:'Sticky selection + learned eviction', line:'ln-s1 dashed fade', col:'var(--s1)', ring:true, pts:[[12.6,0,null,'eviction alone'],[29.0,0.0049,0.0011,'bonus 0.05'],[41.6,0.0085,0.0047,'bonus 0.1'],[59.1,0.0153,0.0115,'bonus 0.2']]}
+  ];
+  /* each point is [fewer fetches %, extra NLL, extra NLL above the floor, tooltip label, point label] */
+  /* where a point label sits: [dx, dy, anchor], chosen so that it clears the three lines */
+  var place = {'skip ¼':[-8,-7,'end'], 'skip ½':[0,-12,'middle'], '0.05':[6,17,'start'], '0.1':[-7,-8,'end'], 'bonus 0.2':[-8,-6,'end']};
+  chart('c-sticky', function(host, W){
+    var H = 340, m = {l:54, r:14, t:28, b:44}, XMAX = 64, YMAX = 0.018;
+    var svg = S('svg', {width:W, height:H, viewBox:'0 0 '+W+' '+H, role:'img', 'aria-label':'Fewer fetches than LRU against extra negative log-likelihood per token, on 10 development books. Sticky selection at a bonus of 0.1: 35% fewer fetches for +0.0073 nats. Skipping half the missing pages: 37% for +0.0103. Sticky selection with learned eviction: 42% for +0.0085. The measurement floor is +0.0038.'}, host);
+    var pw = W-m.l-m.r, ph = H-m.t-m.b;
+    function x(v){ return m.l+pw*v/XMAX; }
+    function y(v){ return m.t+ph*(1-v/YMAX); }
+    [0,0.005,0.010,0.015].forEach(function(tv){
+      var yy = Math.round(y(tv))+0.5;
+      S('line', {x1:m.l, x2:W-m.r, y1:yy, y2:yy, 'class':tv === 0 ? 'axis' : 'grid'}, svg);
+      T(svg, m.l-8, yy+4, tv ? '+'+tv.toFixed(3) : '0', 'tk', 'end');
+    });
+    (W < 440 ? [0,20,40,60] : [0,10,20,30,40,50,60]).forEach(function(tv){
+      T(svg, x(tv), H-m.b+18, tv+'%', 'tk', 'middle');
+    });
+    T(svg, m.l+pw/2, H-8, 'fewer fetches than LRU', 'tk dimt', 'middle');
+    T(svg, 0, 10, 'fidelity cost, nats per token', 'tk dimt', 'start');
+    var yf = Math.round(y(FLOOR))+0.5;
+    S('line', {x1:m.l, x2:W-m.r, y1:yf, y2:yf, 'class':'ref2'}, svg);
+    T(svg, W-m.r-2, yf-6, (W >= 520 ? 'measurement ' : '')+'floor +0.0038', 'tk halo', 'end');
+    series.forEach(function(s){
+      var ln = S('path', {d:'M'+s.pts.map(function(p){ return x(p[0]).toFixed(1)+','+y(p[1]).toFixed(1); }).join('L'), 'class':s.line}, svg);
+      if (!s.ring) ln.setAttribute('pathLength', 1);
+    });
+    series.forEach(function(s){
+      s.pts.forEach(function(p){
+        var cx = x(p[0]), cy = y(p[1]);
+        S('circle', {cx:cx, cy:cy, r:s.ring ? 4.5 : 5, fill:s.ring ? 'var(--panel)' : s.col, stroke:s.ring ? s.col : 'var(--panel)', 'stroke-width':2, 'class':'fade'}, svg);
+        var pl = p[4] && place[p[4]];
+        if (pl && W >= 520) T(svg, cx+pl[0], cy+pl[1], p[4], 'tk halo fade', pl[2]);
+      });
+    });
+    series.forEach(function(s){
+      s.pts.forEach(function(p){
+        var hit = S('circle', {cx:x(p[0]), cy:y(p[1]), r:11, 'class':'hit'}, svg);
+        var cost = p[2] == null ? 'the output is unchanged' : '+'+p[1].toFixed(4)+' nats per token<br>+'+p[2].toFixed(4)+' above the floor';
+        bindTip(hit, '<b>'+s.name+'</b><br>'+p[3]+'<br>'+p[0].toFixed(1)+'% fewer fetches than LRU<br>'+cost);
+      });
+    });
+  });
+});
+
+safe('overview', function(){
+  var rows = [
+    {label:'Two-queue, best setting', v:0.57, text:'0.6%', cls:'f-base', ref:true, tip:'0.6% fewer misses than LRU. The best textbook rule we tried.'},
+    {label:'Learned eviction', v:13, text:'13%', cls:'f-s2', tip:'13% fewer misses than LRU, same slots in every layer.'},
+    {label:'Fixed split', v:11.0, text:'11%', cls:'f-s2', tip:'11.0% fewer misses than LRU with an equal split.'},
+    {label:'One shared pool', v:9.6, text:'10%', cls:'f-s2', tip:'9.6% fewer misses than LRU with an equal split. Nothing tuned.'},
+    {label:'Bélády, offline oracle', v:38.35, text:'38%', cls:'f-outline', ref:true, tip:'38% fewer misses than LRU. Needs the future; a bound for eviction, not a method.'},
+    {label:'Skipping half the missing pages', v:37.3, text:'37%', cls:'f-s2', sep:'changes what the model computes', tip:'37.3% fewer bytes fetched than LRU, for +0.0106 nats per token.'},
+    {label:'Sticky selection (dev. books)', v:34.6, text:'35%', cls:'f-s2', tip:'34.6% fewer fetches than LRU at a bonus of 0.1, on the 10 development books. +0.0035 nats per token above the measurement floor.'}
+  ];
+  chart('c-all', function(host, W){
+    hbars(host, W, {rows:rows, max:42, ticks:[0,10,20,30,40],
+      aria:'Fewer fetches than LRU at 4,096 slots on 20 held-out books: two-queue 0.6%, learned eviction 13%, fixed split 11%, shared pool 10%, Bélády oracle 38%, skipping half the missing pages 37%, sticky selection 35% on the development books.'});
+  });
+});
+
+/* ---------- the priority illustration ---------- */
+safe('ladder', function(){
+  var host = $('ladder'); if (!host) return;
+  var N = 32, K = 7, C = 12, r = rng(77), b = [], a = [], sm = [], bars = [], cached = {}, count = 0, i;
+  for (i=0;i<N;i++){
+    b.push(1.6*r()*r()); a.push(0); sm.push(b[i]);
+    var d = document.createElement('i'); host.appendChild(d); bars.push(d);
+  }
+  var cut = document.createElement('span'); cut.className = 'cut'; host.appendChild(cut);
+  function score(p){ return b[p]+a[p]; }
+  function hPct(v){ return clamp(8+86*(v+0.9)/3.4, 4, 98); }
+  function lowest(sel){
+    var mIdx = -1;
+    for (var p=0;p<N;p++){ if (cached[p] && !sel[p] && (mIdx < 0 || sm[p] < sm[mIdx])) mIdx = p; }
+    return mIdx;
+  }
+  function tick(quiet){
+    var p, e, state = [], sel = {};
+    for (p=0;p<N;p++){ a[p] = 0.8*a[p]+0.35*(r()+r()+r()+r()-2); sm[p] = 0.8*sm[p]+0.2*score(p); state.push(''); }
+    var order = bars.map(function(_, k){ return k; }).sort(function(x, y){ return score(y)-score(x); });
+    for (p=0;p<K;p++) sel[order[p]] = true;
+    for (p=0;p<K;p++){
+      var pg = order[p];
+      if (cached[pg]) continue;
+      if (count >= C){ e = lowest(sel); if (e >= 0){ delete cached[e]; count--; state[e] = 'ev'; } }
+      cached[pg] = true; count++;
+      if (!quiet) state[pg] = 'miss';
+    }
+    for (p=0;p<N;p++){
+      bars[p].style.height = hPct(score(p)).toFixed(1)+'%';
+      bars[p].className = (cached[p] ? 'c ' : '')+(quiet ? '' : state[p]);
+    }
+    cut.style.bottom = hPct((score(order[K-1])+score(order[K]))/2).toFixed(1)+'%';
+  }
+  for (i=0;i<14;i++) tick(true);
+  if (REDUCED || !HAS_IO) return;
+  var timer = 0;
+  new IntersectionObserver(function(es){
+    clearInterval(timer);
+    if (es[es.length-1].isIntersecting) timer = setInterval(function(){ tick(false); }, 1700);
+  }, {threshold:0.3}).observe(host);
+});
+
+/* ---------- sticky selection: sticky score = Quest score + bonus ---------- */
+safe('stickydemo', function(){
+  var host = $('stk'); if (!host) return;
+  /* toy scores; the cache follows sticky selection with LRU eviction. BONUS is in score units, enlarged to be visible. */
+  var N = 32, K = 7, C = 12, BONUS = 0.3, HB = 20*BONUS;
+  var r = rng(77), b = [], a = [], q = [], cols = [], last = {}, count = 0, step = 0, cur = null, phase = 1, i;
+  var eq = $('stk-eq'), sa = $('stk-a'), sb = $('stk-b');
+  for (i=0;i<N;i++){
+    b.push(1.6*r()*r()); a.push(0); q.push(0);
+    var col = document.createElement('i'), qs = document.createElement('span'), bs = document.createElement('span');
+    qs.className = 'q'; bs.className = 'b';
+    col.appendChild(qs); col.appendChild(bs); host.appendChild(col);
+    cols.push({el:col, q:qs, b:bs});
+  }
+  var cut = document.createElement('div'); cut.className = 'cut'; host.appendChild(cut);
+  function isC(p){ return last[p] !== undefined; }
+  function sQuest(p){ return q[p]; }
+  function sSticky(p){ return q[p]+(isC(p) ? BONUS : 0); }
+  function ranked(score){ return cols.map(function(_, k){ return k; }).sort(function(x, y){ return score(y)-score(x); }); }
+  function hq(v){ return clamp(8+20*(v+1.2), 3, 92); }
+  function words(n){ return n+(n === 1 ? ' fetch' : ' fetches'); }
+  function advance(){
+    step++;
+    for (var p=0;p<N;p++){ a[p] = 0.8*a[p]+0.5*(r()+r()+r()+r()-2); q[p] = b[p]+a[p]; }
+    cur = {oq:ranked(sQuest), os:ranked(sSticky)};
+  }
+  function commit(){
+    var sel = {}, k, p, c, e;
+    for (k=0;k<K;k++) sel[cur.os[k]] = true;
+    for (k=0;k<K;k++){
+      p = cur.os[k];
+      if (!isC(p)){
+        if (count >= C){
+          e = -1;
+          for (c=0;c<N;c++){ if (isC(c) && !sel[c] && (e < 0 || last[c] < last[e])) e = c; }
+          if (e >= 0){ delete last[e]; count--; }
+        }
+        count++;
+      }
+      last[p] = step;
+    }
+  }
+  function render(){
+    var order = phase ? cur.os : cur.oq, sel = {}, selQ = {}, nq = 0, ns = 0, k, p;
+    for (k=0;k<K;k++){
+      sel[order[k]] = true; selQ[cur.oq[k]] = true;
+      if (!isC(cur.oq[k])) nq++;
+      if (!isC(cur.os[k])) ns++;
+    }
+    function height(p){ return hq(q[p])+(phase && isC(p) ? HB : 0); }
+    for (p=0;p<N;p++){
+      var h = hq(q[p]), c = isC(p);
+      cols[p].q.style.height = h.toFixed(1)+'%';
+      cols[p].b.style.bottom = h.toFixed(1)+'%';
+      cols[p].b.style.height = (phase && c ? HB : 0).toFixed(1)+'%';
+      cols[p].el.className = c ? 'c' : (sel[p] ? 'miss' : (phase && selQ[p] ? 'saved' : ''));
+    }
+    cut.style.bottom = ((height(order[K-1])+height(order[K]))/2).toFixed(1)+'%';
+    if (sa){ sa.textContent = 'Quest score alone: '+words(nq); sa.className = phase ? '' : 'on'; }
+    if (sb){ sb.textContent = 'With the bonus: '+(phase ? words(ns) : '…'); sb.className = phase ? 'on' : ''; }
+    if (eq) eq.classList.toggle('dimb', !phase);
+  }
+  advance();
+  for (i=0;i<14;i++){ commit(); advance(); }
+  render();
+  if (REDUCED || !HAS_IO) return;
+  var timer = 0;
+  function tick(){
+    if (phase){ commit(); advance(); phase = 0; } else phase = 1;
+    render();
+  }
+  new IntersectionObserver(function(es){
+    clearInterval(timer);
+    if (es[es.length-1].isIntersecting) timer = setInterval(tick, 1900);
+  }, {threshold:0.3}).observe(host);
+});
+
+})();
+</script>
 </body>
 </html>
